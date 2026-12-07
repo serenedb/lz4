@@ -544,6 +544,20 @@ LZ4_memcpy_using_offset_base(BYTE* dstPtr, const BYTE* srcPtr, BYTE* dstEnd, con
 #  endif
 #endif
 
+/* LZ4_PATTERN_COPY :
+ * a match of offset < 64 overlaps the bytes it writes : a copy loading what its previous steps
+ * just stored waits on store-to-load forwarding at each step.
+ * Instead, the start of the match is loaded once into registers,
+ * then stored again at multiples of the offset : nothing written by the match is read back.
+ * Below an offset of 16, its first 32 bytes are shuffled from its first 16 (pshufb, or tbl on aarch64). */
+#ifndef LZ4_PATTERN_COPY
+#  if defined(__SSSE3__) || (defined(__aarch64__) && defined(__ARM_NEON) && !defined(__ARM_BIG_ENDIAN))
+#    define LZ4_PATTERN_COPY 1
+#  else
+#    define LZ4_PATTERN_COPY 0
+#  endif
+#endif
+
 #if LZ4_WILDCOPY64
 /* customized variant of memcpy, which can overwrite up to 64 bytes beyond dstEnd */
 LZ4_FORCE_INLINE void
@@ -557,6 +571,7 @@ LZ4_wildCopy64(void* dstPtr, const void* srcPtr, void* dstEnd)
 }
 #endif
 
+#if !LZ4_WILDCOPY64 || !LZ4_PATTERN_COPY
 /* customized variant of memcpy, which can overwrite up to 32 bytes beyond dstEnd
  * this version copies two times 16 bytes (instead of one time 32 bytes)
  * because it must be compatible with offsets >= 16. */
@@ -569,6 +584,7 @@ LZ4_wildCopy32(void* dstPtr, const void* srcPtr, void* dstEnd)
 
     do { LZ4_memcpy(d,s,16); LZ4_memcpy(d+16,s+16,16); d+=32; s+=32; } while (d<e);
 }
+#endif
 
 /* customized variant of memcpy, which can overwrite up to 16 bytes beyond dstEnd,
  * for non-overlapping buffers */
@@ -581,6 +597,106 @@ LZ4_wildCopy16(void* dstPtr, const void* srcPtr, void* dstEnd)
 
     do { LZ4_memcpy(d,s,16); d+=16; s+=16; } while (d<e);
 }
+
+#if LZ4_PATTERN_COPY
+#  if defined(__SSSE3__)
+#    include <tmmintrin.h>   /* _mm_shuffle_epi8 */
+typedef __m128i LZ4_vec16;
+#    define LZ4_load16(p)       _mm_loadu_si128((const __m128i*)(const void*)(p))
+#    define LZ4_store16(p, v)   _mm_storeu_si128((__m128i*)(void*)(p), (v))
+#    define LZ4_shuffle16(v, i) _mm_shuffle_epi8((v), (i))
+#  else
+#    include <arm_neon.h>    /* vqtbl1q_u8 */
+typedef uint8x16_t LZ4_vec16;
+#    define LZ4_load16(p)       vld1q_u8(p)
+#    define LZ4_store16(p, v)   vst1q_u8((p), (v))
+#    define LZ4_shuffle16(v, i) vqtbl1q_u8((v), (i))
+#  endif
+
+/* LZ4_patternMask[offset][i] : byte i of a match comes from byte LZ4_patternMask[offset][i] of the match source.
+ * Offset 0 is invalid : its index selects 0, the match is cleared. */
+static const BYTE LZ4_patternMask[16][32] = {
+    { 0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,
+      0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80 },
+    { 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 },
+    { 0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1 },
+    { 0,1,2,0,1,2,0,1,2,0,1,2,0,1,2,0,1,2,0,1,2,0,1,2,0,1,2,0,1,2,0,1 },
+    { 0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3 },
+    { 0,1,2,3,4,0,1,2,3,4,0,1,2,3,4,0,1,2,3,4,0,1,2,3,4,0,1,2,3,4,0,1 },
+    { 0,1,2,3,4,5,0,1,2,3,4,5,0,1,2,3,4,5,0,1,2,3,4,5,0,1,2,3,4,5,0,1 },
+    { 0,1,2,3,4,5,6,0,1,2,3,4,5,6,0,1,2,3,4,5,6,0,1,2,3,4,5,6,0,1,2,3 },
+    { 0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7 },
+    { 0,1,2,3,4,5,6,7,8,0,1,2,3,4,5,6,7,8,0,1,2,3,4,5,6,7,8,0,1,2,3,4 },
+    { 0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1 },
+    { 0,1,2,3,4,5,6,7,8,9,10,0,1,2,3,4,5,6,7,8,9,10,0,1,2,3,4,5,6,7,8,9 },
+    { 0,1,2,3,4,5,6,7,8,9,10,11,0,1,2,3,4,5,6,7,8,9,10,11,0,1,2,3,4,5,6,7 },
+    { 0,1,2,3,4,5,6,7,8,9,10,11,12,0,1,2,3,4,5,6,7,8,9,10,11,12,0,1,2,3,4,5 },
+    { 0,1,2,3,4,5,6,7,8,9,10,11,12,13,0,1,2,3,4,5,6,7,8,9,10,11,12,13,0,1,2,3 },
+    { 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,0,1 }
+};
+/* the largest multiple of the offset <= 32 : the first 32 bytes of the match repeat at this distance */
+static const BYTE LZ4_patternStride[16] = { 32, 32, 32, 30, 32, 30, 30, 28, 32, 27, 30, 22, 24, 26, 28, 30 };
+
+/* LZ4_memcpy_using_offset() : copy a match of offset < 16 (srcPtr + offset == dstPtr),
+ * can overwrite up to 32 bytes beyond dstEnd, reads 16 bytes from srcPtr */
+LZ4_FORCE_INLINE void
+LZ4_memcpy_using_offset(BYTE* dstPtr, const BYTE* srcPtr, BYTE* dstEnd, const size_t offset)
+{
+    const BYTE* const mask = LZ4_patternMask[offset];
+    size_t const stride = LZ4_patternStride[offset];
+    LZ4_vec16 const src = LZ4_load16(srcPtr);
+    LZ4_vec16 const lo = LZ4_shuffle16(src, LZ4_load16(mask));
+    LZ4_vec16 const hi = LZ4_shuffle16(src, LZ4_load16(mask + 16));
+    assert(offset < 16);
+    do {
+        LZ4_store16(dstPtr, lo);
+        LZ4_store16(dstPtr + 16, hi);
+        dstPtr += stride;
+    } while (dstPtr < dstEnd);
+}
+
+/* LZ4_copyPeriod16() : copy a match of offset 16-31 (srcPtr + offset == dstPtr),
+ * can overwrite up to 31 bytes beyond dstEnd.
+ * Its first period is held in two pieces, its first and its last 16 bytes, stored at each period. */
+LZ4_FORCE_INLINE void
+LZ4_copyPeriod16(BYTE* dstPtr, const BYTE* srcPtr, BYTE* dstEnd, const size_t offset)
+{
+    LZ4_vec16 const head = LZ4_load16(srcPtr);
+    LZ4_vec16 const tail = LZ4_load16(srcPtr + offset - 16);
+    assert(offset >= 16 && offset < 32);
+    do {
+        LZ4_store16(dstPtr, head);
+        LZ4_store16(dstPtr + offset - 16, tail);
+        dstPtr += offset;
+    } while (dstPtr < dstEnd);
+}
+
+/* LZ4_copyPeriod32() : copy a match of offset 32-63 (srcPtr + offset == dstPtr),
+ * can overwrite up to 63 bytes beyond dstEnd.
+ * Its first period is held in two pieces, its first and its last 32 bytes, stored at each period ;
+ * a match of at most 32 bytes takes only the first piece. */
+LZ4_FORCE_INLINE void
+LZ4_copyPeriod32(BYTE* dstPtr, const BYTE* srcPtr, BYTE* dstEnd, const size_t offset)
+{
+    LZ4_vec16 const head0 = LZ4_load16(srcPtr);
+    LZ4_vec16 const head1 = LZ4_load16(srcPtr + 16);
+    assert(offset >= 32 && offset < 64);
+    LZ4_store16(dstPtr, head0);
+    LZ4_store16(dstPtr + 16, head1);
+    if (dstPtr + 32 < dstEnd) {
+        LZ4_vec16 const tail0 = LZ4_load16(srcPtr + offset - 32);
+        LZ4_vec16 const tail1 = LZ4_load16(srcPtr + offset - 16);
+        do {
+            LZ4_store16(dstPtr + offset - 32, tail0);
+            LZ4_store16(dstPtr + offset - 16, tail1);
+            dstPtr += offset;
+            LZ4_store16(dstPtr, head0);
+            LZ4_store16(dstPtr + 16, head1);
+        } while (dstPtr + 32 < dstEnd);
+    }
+}
+
+#else
 
 /* LZ4_memcpy_using_offset()  presumes :
  * - dstEnd >= dstPtr + MINMATCH
@@ -624,7 +740,8 @@ LZ4_memcpy_using_offset(BYTE* dstPtr, const BYTE* srcPtr, BYTE* dstEnd, const si
         dstPtr += 8;
     }
 }
-#endif
+#endif   /* LZ4_PATTERN_COPY */
+#endif   /* LZ4_FAST_DEC_LOOP */
 
 
 /*-************************************
@@ -2534,6 +2651,21 @@ LZ4_decompress_generic(
             cpy = op + ml;
 
             assert((op <= oend) && (oend-op >= 64));
+#if LZ4_PATTERN_COPY
+            if (likely(offset >= 64)) {
+    #if LZ4_WILDCOPY64
+                LZ4_wildCopy64(op, match, cpy);
+    #else
+                LZ4_wildCopy32(op, match, cpy);
+    #endif
+            } else if (offset >= 32) {
+                LZ4_copyPeriod32(op, match, cpy, offset);
+            } else if (offset >= 16) {
+                LZ4_copyPeriod16(op, match, cpy, offset);
+            } else {
+                LZ4_memcpy_using_offset(op, match, cpy, offset);
+            }
+#else
             if (unlikely(offset<16)) {
                 LZ4_memcpy_using_offset(op, match, cpy, offset);
     #if LZ4_WILDCOPY64
@@ -2543,6 +2675,7 @@ LZ4_decompress_generic(
             } else {
                 LZ4_wildCopy32(op, match, cpy);
             }
+#endif
 
             op = cpy;   /* wildcopy correction */
         }
