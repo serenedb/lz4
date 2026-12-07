@@ -1486,12 +1486,20 @@ LZ4HC_compress_hashChain_anyDict(LZ4HC_CCtx_internal* const ctx,
     return LZ4HC_compress_hashChain(ctx, src, dst, srcSizePtr, maxOutputSize, maxNbAttempts, limit, dict, pa_off);
 }
 
-static int LZ4HC_compress_optimal( LZ4HC_CCtx_internal* ctx,
+LZ4_FORCE_INLINE int LZ4HC_compress_optimal( LZ4HC_CCtx_internal* ctx,
     const char* const source, char* dst,
     int* srcSizePtr, int dstCapacity,
     int const nbSearches, int const nbSearchesSeq, int const targetLength,
     const limitedOutput_directive limit,
     const dictCtx_directive dict,
+    const HCfavor_e favorDecSpeed,
+    const patternAnalysis_e patternAnalysis);
+
+LZ4_FORCE_NOINLINE int LZ4HC_compress_optimal_noExtDict( LZ4HC_CCtx_internal* ctx,
+    const char* const source, char* dst,
+    int* srcSizePtr, int dstCapacity,
+    int const nbSearches, int const nbSearchesSeq, int const targetLength,
+    const limitedOutput_directive limit,
     const HCfavor_e favorDecSpeed,
     const patternAnalysis_e patternAnalysis);
 
@@ -1540,13 +1548,20 @@ LZ4HC_compress_generic_internal (
                                 src, dst, srcSizePtr, dstCapacity,
                                 cParam.nbSearches, limit, dict, patternAnalysis);
         } else {
-            assert(cParam.strat == lz4opt);
             /* level 10 : pattern analysis only for long runs, like level 9 ;
              * levels 11-12 : their longer searches need it on short runs too */
-            result = LZ4HC_compress_optimal(ctx,
+            patternAnalysis_e const patternAnalysis = (cLevel <= LZ4HC_CLEVEL_OPT_MIN) ? pa_longRuns : pa_all;
+            assert(cParam.strat == lz4opt);
+            if (dict == noDictCtx && ctx->lowLimit == ctx->dictLimit)
+                result = LZ4HC_compress_optimal_noExtDict(ctx,
                                 src, dst, srcSizePtr, dstCapacity,
                                 cParam.nbSearches, cParam.nbSearchesSeq, (int)cParam.targetLength, limit,
-                                dict, favor, (cLevel <= LZ4HC_CLEVEL_OPT_MIN) ? pa_longRuns : pa_all);
+                                favor, patternAnalysis);
+            else
+                result = LZ4HC_compress_optimal(ctx,
+                                src, dst, srcSizePtr, dstCapacity,
+                                cParam.nbSearches, cParam.nbSearchesSeq, (int)cParam.targetLength, limit,
+                                dict, favor, patternAnalysis);
         }
         if ((limit == fillOutput) && (result > 0) && (*srcSizePtr < srcSize)) {
             /* fillOutput : compression stopped before the end of input.
@@ -2248,7 +2263,7 @@ _last_literals:
     return (int) ((char*)op-dst);
 }
 
-static int LZ4HC_compress_optimal ( LZ4HC_CCtx_internal* ctx,
+LZ4_FORCE_INLINE int LZ4HC_compress_optimal ( LZ4HC_CCtx_internal* ctx,
                                     const char* const source,
                                     char* dst,
                                     int* srcSizePtr,
@@ -2282,6 +2297,21 @@ static int LZ4HC_compress_optimal ( LZ4HC_CCtx_internal* ctx,
                     nbSearches, nbSearchesSeq, targetLength, limit, dict, favorDecSpeed, patternAnalysis, opt);
 #endif
   }
+}
+
+
+/* The optimal parser without any dictionary, out of line : see LZ4HC_compress_hashChain_noExtDict() */
+LZ4_FORCE_NOINLINE int LZ4HC_compress_optimal_noExtDict( LZ4HC_CCtx_internal* ctx,
+    const char* const source, char* dst,
+    int* srcSizePtr, int dstCapacity,
+    int const nbSearches, int const nbSearchesSeq, int const targetLength,
+    const limitedOutput_directive limit,
+    const HCfavor_e favorDecSpeed,
+    const patternAnalysis_e patternAnalysis)
+{
+    return LZ4HC_compress_optimal(ctx, source, dst, srcSizePtr, dstCapacity,
+                                  nbSearches, nbSearchesSeq, targetLength, limit,
+                                  noExtDictHc, favorDecSpeed, patternAnalysis);
 }
 
 
