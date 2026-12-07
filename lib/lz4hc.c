@@ -227,6 +227,16 @@ int LZ4HC_countBack(const BYTE* const ip, const BYTE* const match,
     assert(ip >= iMin); assert((size_t)(ip-iMin) < (1U<<31));
     assert(match >= mMin); assert((size_t)(match - mMin) < (1U<<31));
 
+#if defined(__AVX2__)
+    /* long backward extensions : 32 bytes per comparison */
+    while ((back - min) >= 32) {
+        U32 const neq = ~(U32)_mm256_movemask_epi8(_mm256_cmpeq_epi8(
+                            _mm256_loadu_si256((const __m256i*)(const void*)(ip + back - 32)),
+                            _mm256_loadu_si256((const __m256i*)(const void*)(match + back - 32))));
+        if (neq) return back - (int)__builtin_clz(neq);
+        back -= 32;
+    }
+#endif
     while ((back - min) > 3) {
         U32 const v = LZ4_read32(ip + back - 4) ^ LZ4_read32(match + back - 4);
         if (v) {
@@ -930,6 +940,15 @@ LZ4HC_countPattern(const BYTE* ip, const BYTE* const iEnd, U32 const pattern32)
     reg_t const pattern = (sizeof(pattern)==8) ?
         (reg_t)pattern32 + (((reg_t)pattern32) << (sizeof(pattern)*4)) : pattern32;
 
+#if defined(__AVX2__)
+    {   __m256i const pattern256 = _mm256_set1_epi32((int)pattern32);
+        while (likely(ip < iEnd-31)) {
+            U32 const neq = ~(U32)_mm256_movemask_epi8(_mm256_cmpeq_epi8(
+                                _mm256_loadu_si256((const __m256i*)(const void*)ip), pattern256));
+            if (neq) return (unsigned)(ip - iStart) + (unsigned)__builtin_ctz(neq);
+            ip += 32;
+    }   }
+#endif
     while (likely(ip < iEnd-(sizeof(pattern)-1))) {
         reg_t const diff = LZ4_read_ARCH(ip) ^ pattern;
         if (!diff) { ip+=sizeof(pattern); continue; }

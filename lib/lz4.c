@@ -107,6 +107,9 @@
 #endif
 #include "lz4.h"
 /* see also "memory routines" below */
+#if defined(__AVX2__)
+#  include <immintrin.h>
+#endif
 
 
 /*-************************************
@@ -859,6 +862,22 @@ unsigned LZ4_count(const BYTE* pIn, const BYTE* pMatch, const BYTE* pInLimit)
         } else {
             return LZ4_NbCommonBytes(diff);
     }   }
+
+#if defined(__AVX2__)
+    /* matches beyond 16 bytes : 32 bytes per comparison (an 8-byte one first : most are shorter) */
+    if (likely(pIn < pInLimit-(STEPSIZE-1))) {
+        reg_t const diff = LZ4_read_ARCH(pMatch) ^ LZ4_read_ARCH(pIn);
+        if (diff) return (unsigned)(pIn - pStart) + LZ4_NbCommonBytes(diff);
+        pIn+=STEPSIZE; pMatch+=STEPSIZE;
+    }
+    while (likely(pIn < pInLimit-31)) {
+        U32 const neq = ~(U32)_mm256_movemask_epi8(_mm256_cmpeq_epi8(
+                            _mm256_loadu_si256((const __m256i*)(const void*)pIn),
+                            _mm256_loadu_si256((const __m256i*)(const void*)pMatch)));
+        if (neq) return (unsigned)(pIn - pStart) + (unsigned)__builtin_ctz(neq);
+        pIn+=32; pMatch+=32;
+    }
+#endif
 
     /* no `continue` : gcc predicts it unlikely, and moves the loop body out of line (#2145) */
     while (likely(pIn < pInLimit-(STEPSIZE-1))) {
