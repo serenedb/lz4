@@ -3246,15 +3246,15 @@ static size_t LZ4F_decodeBlock(LZ4F_dctx* dctx, const BYTE* src, size_t srcSize,
 }
 
 /* LZ4F_decodeProgressive() :
- * The frame's first block is incomplete (dctx->tmpInSize bytes gathered so far into tmpIn) :
- * decode its complete sequences into @dst, up to @dstCapacity bytes, without waiting for the rest.
- * The rest is decoded once the block is complete, with this output as history.
+ * Decode the complete sequences of the block's next @srcSize bytes at @src into @dst, up to @dstCapacity bytes,
+ * leaving the rest of the block (at least its last literals) for later, with this output as history :
+ * the frame's first block, still incomplete (gathered into tmpIn so far), or its last block, larger than dst.
  * @return : decoded size, or an error code */
-static size_t LZ4F_decodeProgressive(LZ4F_dctx* dctx, BYTE* dst, size_t dstCapacity, const BYTE* dstStart)
+static size_t LZ4F_decodeProgressive(LZ4F_dctx* dctx, const BYTE* src, size_t srcSize,
+                                     BYTE* dst, size_t dstCapacity, const BYTE* dstStart)
 {
     size_t seqSize;
-    size_t const decodedSize = LZ4F_decodeBlock(dctx,
-                                dctx->tmpIn + dctx->tmpInDecoded, dctx->tmpInSize - dctx->tmpInDecoded,
+    size_t const decodedSize = LZ4F_decodeBlock(dctx, src, srcSize,
                                 dst, MIN(dstCapacity, dctx->maxBlockSize - dctx->blockDecoded), &seqSize);
     if (LZ4F_isError(decodedSize) || (decodedSize == 0)) return decodedSize;
     if (dctx->blockDecoded == 0) {
@@ -3565,7 +3565,9 @@ size_t LZ4F_decompress(LZ4F_dctx* dctx,
                  * unless a block checksum must be verified first */
                 if ( dctx->progressiveFrame && (dctx->blockNb == 1)
                   && !dctx->frameInfo.blockChecksumFlag && (dstPtr != NULL) ) {
-                    size_t const decodedSize = LZ4F_decodeProgressive(dctx, dstPtr, (size_t)(dstEnd - dstPtr), dstStart);
+                    size_t const decodedSize = LZ4F_decodeProgressive(dctx,
+                                                    dctx->tmpIn + dctx->tmpInDecoded, dctx->tmpInSize - dctx->tmpInDecoded,
+                                                    dstPtr, (size_t)(dstEnd - dstPtr), dstStart);
                     if (LZ4F_isError(decodedSize)) { nextSrcSizeHint = decodedSize; goto _output; }
                     dstPtr += decodedSize;
                 }
@@ -3620,6 +3622,24 @@ size_t LZ4F_decompress(LZ4F_dctx* dctx,
                 LZ4F_endBlock(dctx);
                 dctx->dStage = dstage_getBlockHeader;  /* end of block, let's get another one */
                 break;
+            }
+
+            /* The frame's last block, with history, when dst may be sized for the frame (ex: Arrow IPC buffers) :
+             * decoded into tmpOut, it would reference its history in dst as an external dictionary, then be copied.
+             * Instead, its sequences which fit are decoded directly, as a block decoded progressively,
+             * leaving to tmpOut only the rest (at least the last literals).
+             * Not with history in tmpOut, which keeps decoding there in prefix mode,
+             * nor with independent blocks out of progressive frames : tmpOutBuffer has no room for that history
+             * (see the dictionary management below). Without history, decoding into tmpOut costs only the copy. */
+            if ( (dstPtr != NULL) && (dstPtr < dstEnd) && (dctx->dictSize > 0)
+              && ((dctx->frameInfo.blockMode == LZ4F_blockLinked) || dctx->progressiveFrame)
+              && LZ4F_endMarkFollows(srcPtr, srcEnd, 0)
+              && ((const BYTE*)dctx->dict + dctx->dictSize != dctx->tmpOut) ) {
+                size_t const decodedSize = LZ4F_decodeProgressive(dctx,
+                                                selectedIn + dctx->tmpInDecoded, dctx->tmpInTarget - dctx->tmpInDecoded,
+                                                dstPtr, (size_t)(dstEnd - dstPtr), dstStart);
+                if (LZ4F_isError(decodedSize)) { nextSrcSizeHint = decodedSize; goto _output; }
+                dstPtr += decodedSize;
             }
 
             /* not enough place into dst : decode into tmpOut */
